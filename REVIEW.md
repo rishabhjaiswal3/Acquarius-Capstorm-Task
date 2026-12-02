@@ -1,70 +1,50 @@
 # Code review
 
-Review of the two samples in the assessment. Problems are ranked within each sample. Critical items can leak or destroy data. High items will fail or stall under real traffic. Medium items make the code wrong or hard to change. Low items are cleanup.
+Highest severity first.
 
-## Sample 1 — OrdersController
+## 1. C# OrdersController
 
-### 1. Critical — SQL injection in Search
+1. SQL injection
+   - Problem: `customer` is stuck into the SQL string. A quote in the input changes the query. With the `sa` login that can read or change the database.
+   - Fix: pass `customer` as a parameter. Do not concatenate it.
 
-`customer` is joined into the SQL text with quotes. A value such as `' OR 1=1 --` changes the query. The caller can read rows they should not see, and with this `sa` login they can change or delete data.
+2. Password in the source file
+   - Problem: the connection string has the production server and the `sa` password. Anyone with the code has full access. `sa` can do anything on the server.
+   - Fix: read the connection string from configuration. Use a login that can only touch the tables this app needs.
 
-Use a parameter (`@customer`). Do not build SQL by concatenating request text.
+3. Failed create still returns 200
+   - Problem: `catch (Exception) { return Ok(); }` hides a failed save. The caller thinks the order was stored. Nothing is logged.
+   - Fix: return 400 for a bad order and 201 when the row is saved. Let an unexpected failure be a 500.
 
-### 2. Critical — Production password in source
+4. Connection is never closed
+   - Problem: `conn`, the command, and the reader are not disposed. A throw in `decimal.Parse` or the tax call leaves the connection open. The pool runs out.
+   - Fix: `await using` on the connection, command, and reader.
 
-The connection string contains a `sa` password and a production server name. Anyone with the repo, a build log, or a decompiled assembly has full access to that database. `sa` is also the wrong login for an app: it can do anything on the server.
+5. New HttpClient per order, blocked on `.Result`
+   - Problem: `new HttpClient()` on every row exhausts sockets. `.Result` blocks a thread and can deadlock. The database reader stays open during the HTTP call.
+   - Fix: one `IHttpClientFactory` client. `await` the call after the database read is finished.
 
-Read the connection string from configuration or a secret store. Use a login that can only read and write the tables this app needs.
+6. Tax call inside the row loop
+   - Problem: 200 orders means 200 HTTP calls before the method returns. One failure fails the whole search.
+   - Fix: load a page of orders, close the reader, then call the tax API. If the rate is not a number, return an error for that request.
 
-### 3. Critical — Create hides every failure and returns success
+7. `new ShopDbContext()` inside the controller
+   - Problem: the context is not injected and not disposed. Search ignores it and opens a second connection by hand.
+   - Fix: inject `ShopDbContext` and use it for search and create.
 
-`catch (Exception) { return Ok(); }` turns a failed save into HTTP 200. The caller thinks the order was stored. Duplicate keys, deadlocks, and bugs all disappear. There is no log.
+8. `decimal.Parse` on the tax response
+   - Problem: an empty body or a different decimal separator throws. The request becomes a 500.
+   - Fix: `decimal.TryParse` with `CultureInfo.InvariantCulture`.
 
-Let an unexpected exception become a 500. Return 400 for a bad order and 201 when the row is actually saved.
+9. No check on input, no page limit, sync action
+   - Problem: a null `customer` becomes an empty string and can return a huge set. `Create` accepts an order with no customer. The sync method holds a thread until the database and HTTP work finish.
+   - Fix: require `customer`, cap the page, make the actions `async`, and take a `CancellationToken`.
 
-### 4. High — The SQL connection, command, and reader are never disposed
+10. `SELECT *` and returning the entity
+    - Problem: the query reads columns it never uses. Serializing `Order` can send navigation properties the client does not need.
+    - Fix: select the columns you return. Return a small `OrderResponse`.
 
-`conn.Open()` has no `using` and no `Close`. If `decimal.Parse` or the tax call throws, the connection stays open until garbage collection. Under load the pool runs out and new requests wait or fail.
-
-Dispose the connection, command, and reader with `await using`, including on the failure path.
-
-### 5. High — A new HttpClient per order, blocked with .Result
-
-`new HttpClient()` for every order leaves sockets in `TIME_WAIT` until the process cannot open new connections. `.Result` blocks a thread-pool thread. On a context that captures synchronization, that pattern deadlocks. One slow tax call stalls a thread for the whole wait, and the database reader is still open while that happens.
-
-Use `IHttpClientFactory` and `await`. Finish the database read first, then call the tax API.
-
-### 6. High — One tax HTTP call per row, inside the read loop
-
-A search that returns 200 orders makes 200 sequential HTTP calls before the method can return. The report gets slower as the table grows, and one tax-API failure fails the whole search after some of the work is already done.
-
-Page the search. Load the orders, release the database connection, then call the tax API. If the tax API is down, return a clear error instead of a partial list with an unhandled exception.
-
-### 7. Medium — ShopDbContext is constructed in the controller
-
-`new ShopDbContext()` skips dependency injection, so tests cannot substitute a database and the context is not disposed. Search ignores this context and opens a second connection by hand. Two styles of data access in one class will drift apart.
-
-Inject `ShopDbContext` (or a repository) and use it for both actions.
-
-### 8. Medium — Search trusts the tax response and the culture of decimal.Parse
-
-`decimal.Parse(rate)` throws on an empty body, a word, or a number that uses a different decimal separator. That exception is unhandled, so the user gets a 500 and the connection leak from item 4.
-
-Parse with `decimal.TryParse` and `CultureInfo.InvariantCulture`. If the value is not a number, fail that order with a logged error rather than crashing the request.
-
-### 9. Medium — No validation, no paging, no cancellation
-
-`customer` can be null. In C#, `null` concatenated into a string becomes empty, so the query searches for an empty name and can return a large set. `Create` accepts any `Order`, including a missing customer. `Search` is synchronous, so it holds a thread for the whole database and HTTP work. Nothing stops the work when the client disconnects.
-
-Require `customer`. Cap the page size. Use `async` actions and pass `CancellationToken`.
-
-### 10. Low — The action returns the entity and SELECT *
-
-`List<Order>` will serialize every property, including navigation collections if those exist, which can loop or leak columns the page does not need. `SELECT *` pulls columns the method never reads.
-
-Return a small response type with the fields the client needs. Name those columns in the query.
-
-### Rewritten Search and Create
+### Replacement
 
 ```csharp
 [ApiController]
@@ -86,13 +66,10 @@ public sealed class OrdersController : ControllerBase
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(customer) || customer.Length > 200)
-        {
             return ValidationProblem("Customer is required and must be at most 200 characters.");
-        }
 
         var term = customer.Trim();
-        var orders = await _db.Orders
-            .AsNoTracking()
+        var orders = await _db.Orders.AsNoTracking()
             .Where(order => order.CustomerName == term)
             .OrderByDescending(order => order.Id)
             .Take(50)
@@ -104,9 +81,7 @@ public sealed class OrdersController : ControllerBase
         {
             var rate = await tax.GetStringAsync($"tax/{orders[i].Id}", cancellationToken);
             if (!decimal.TryParse(rate, NumberStyles.Number, CultureInfo.InvariantCulture, out var value))
-            {
                 return Problem($"Tax service returned a non-numeric rate for order {orders[i].Id}.");
-            }
 
             orders[i] = orders[i] with { Tax = value };
         }
@@ -120,9 +95,7 @@ public sealed class OrdersController : ControllerBase
         CancellationToken cancellationToken)
     {
         if (!ModelState.IsValid)
-        {
             return ValidationProblem(ModelState);
-        }
 
         var order = new Order
         {
@@ -132,76 +105,59 @@ public sealed class OrdersController : ControllerBase
         _db.Orders.Add(order);
         await _db.SaveChangesAsync(cancellationToken);
 
-        return CreatedAtAction(nameof(Search), new { customer = order.CustomerName },
+        return CreatedAtAction(
+            nameof(Search),
+            new { customer = order.CustomerName },
             new OrderResponse(order.Id, order.Total, 0));
     }
 }
 ```
 
-`CreateOrderRequest` carries the validation attributes. The connection string stays in configuration, not in this file. The `"tax"` client is registered once in `Program.cs` with `AddHttpClient`. A save that throws is no longer caught and reported as success.
+Connection string stays in configuration. Register the `"tax"` client once with `AddHttpClient`. Do not catch save errors and return `Ok()`.
 
-## Sample 2 — 2025 orders report
+## 2. SQL report
 
-The query is asked to return every matching 2025 order from a 20 million row table. Several predicates cannot use an index, and one of them can make the query return nothing.
+20 million orders. The query asks for every matching 2025 row.
 
-### 1. High — YEAR(OrderDate) cannot use an index on OrderDate
+1. `YEAR(o.OrderDate) = 2025`
+   - Problem: the function on the column blocks an index seek. SQL Server scans the table.
+   - Fix: `o.OrderDate >= '20250101' AND o.OrderDate < '20260101'`.
 
-`YEAR(o.OrderDate) = 2025` applies a function to the column. SQL Server scans the orders instead of seeking the 2025 range. On 20 million rows that scan is the main reason the report is slow.
+2. `NOT IN (SELECT OrderId FROM Refunds)`
+   - Problem: if any `OrderId` in `Refunds` is NULL, `NOT IN` matches nothing and the report is empty.
+   - Fix: `NOT EXISTS` on `Refunds.OrderId = o.Id`.
 
-Write a range: `OrderDate >= '2025-01-01' AND OrderDate < '2026-01-01'`.
+3. `LIKE '%' + @name + '%'`
+   - Problem: a leading `%` cannot use an index on `Customers.Name`. Every name is read.
+   - Fix: if a prefix search is enough, use `@name + '%'`. If the search must match the middle of the name, use a full-text index and `CONTAINS`.
 
-### 2. High — NOT IN against a subquery that may contain NULL
+4. `SELECT *` and `FROM Orders o, Customers c`
+   - Problem: every column is read and sorted. The old join form becomes a cross join if the condition is dropped.
+   - Fix: name the columns. Use `INNER JOIN`.
 
-`NOT IN (SELECT OrderId FROM Refunds)` is unknown when any `OrderId` in `Refunds` is NULL. The whole predicate then rejects every order, so the report can be empty even though most orders were not refunded. The anti-join is also a heavy plan compared with `NOT EXISTS`.
+5. No page size
+   - Problem: one year of orders is sorted in one go. That sort spills to disk.
+   - Fix: `OFFSET / FETCH` with a max page size. Index `OrderDate` so the sort matches the index.
 
-Use `NOT EXISTS` correlated on the order id. It treats NULL the way people expect: a refund row with a NULL order id does not match.
-
-### 3. High — Leading wildcard on the customer name
-
-`LIKE '%' + @name + '%'` cannot seek a normal index on `Customers.Name`. Every customer name is read. That is acceptable for a rare search. It is expensive when it runs against the full customer table on every report load.
-
-Prefer a prefix search (`@name + '%'`) if the product allows it, and add an index on `Name`. If the product must search the middle of the name, add a full-text index and use `CONTAINS`.
-
-### 4. Medium — SELECT * and the old comma join
-
-`SELECT *` returns every column of both tables, so the sort and the network copy data the page never shows. A covering index also cannot help while the query asks for every column. `FROM Orders o, Customers c` is an inner join written in the old form. A missing condition in that style becomes a cross join.
-
-Name the columns. Write `INNER JOIN`.
-
-### 5. Medium — No page size, and the sort has nothing to lean on
-
-The report asks for all matching 2025 orders, then sorts them. Even after the date predicate is fixed, one year of a 20 million row table can be a very large sort. `ORDER BY OrderDate DESC` with no supporting index spills that sort to disk.
-
-Page the report (`OFFSET / FETCH` or keyset pagination). Add an index that matches the date range and the sort.
-
-### Rewrite
+### Replacement
 
 ```sql
-SELECT
-    o.Id,
-    o.OrderDate,
-    o.CustomerId,
-    c.Name,
-    o.Total
+SELECT o.Id, o.OrderDate, o.CustomerId, c.Name, o.Total
 FROM Orders AS o
 INNER JOIN Customers AS c ON c.Id = o.CustomerId
 WHERE o.OrderDate >= '20250101'
   AND o.OrderDate < '20260101'
   AND c.Name LIKE @name + '%'
   AND NOT EXISTS (
-      SELECT 1
-      FROM Refunds AS r
-      WHERE r.OrderId = o.Id
+      SELECT 1 FROM Refunds AS r WHERE r.OrderId = o.Id
   )
 ORDER BY o.OrderDate DESC, o.Id DESC
 OFFSET @skip ROWS FETCH NEXT @take ROWS ONLY;
 ```
 
-`@name + '%'` is the prefix form. If the search must stay "contains", replace that line with `CONTAINS(c.Name, @name)` and keep the full-text index below. `@skip` and `@take` come from the page number, and `@take` should have a maximum.
-
 ### Indexes
 
-- `Orders (OrderDate, Id) INCLUDE (CustomerId, Total)` so the 2025 range and the `ORDER BY` can be served without a sort of the whole year. Include only columns the query returns.
-- `Refunds (OrderId)` so the `NOT EXISTS` probe is a seek. Make it unique if an order has at most one refund.
-- `Customers (Name) INCLUDE (Id)` for the prefix search. For a contains search, a full-text index on `Customers.Name` instead of this B-tree.
-- The foreign key `Orders.CustomerId` should already be indexed. If it is not, add `Orders (CustomerId)`.
+- `Orders (OrderDate, Id) INCLUDE (CustomerId, Total)` for the date range and the `ORDER BY`.
+- `Refunds (OrderId)` for the `NOT EXISTS` lookup. Unique if an order has one refund.
+- `Customers (Name)` for the prefix search. Full-text on `Name` if the search stays "contains".
+- `Orders (CustomerId)` if the foreign key is not already indexed.
