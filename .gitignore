@@ -1,0 +1,10 @@
+bin/
+obj/
+.vs/
+*.user
+TestResults/
+.DS_Store
+node_modules/
+dist/
+.env
+Tasks.md

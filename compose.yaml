@@ -1,0 +1,29 @@
+services:
+  sql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Express
+      MSSQL_SA_PASSWORD: ${SA_PASSWORD}
+    ports:
+      - "1433:1433"
+
+  api:
+    build: ./backend
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ApplyMigrations: "true"
+      EnableSwagger: "true"
+      ConnectionStrings__DefaultConnection: Server=sql,1433;Database=TicketTracker;User Id=sa;Password=${SA_PASSWORD};TrustServerCertificate=True
+    ports:
+      - "8080:8080"
+    depends_on:
+      - sql
+
+  web:
+    build: ./frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - api

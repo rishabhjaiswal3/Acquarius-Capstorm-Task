@@ -1,0 +1,18 @@
+@TicketTracker.Api_HostAddress = http://localhost:5016
+
+GET {{TicketTracker.Api_HostAddress}}/tickets
+Accept: application/json
+
+###
+
+POST {{TicketTracker.Api_HostAddress}}/tickets
+Content-Type: application/json
+
+{
+  "title": "Printer jam",
+  "description": "Lobby printer is stuck.",
+  "status": "open",
+  "priority": "medium"
+}
+
+###
